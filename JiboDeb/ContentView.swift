@@ -78,7 +78,10 @@ struct ContentView: View {
                 if store.isWorking {
                     ProgressView(store.statusLine)
                         .padding()
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .background(
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(Color(UIColor.secondarySystemBackground))
+                        )
                 }
             }
             .sheet(item: $selected) { pkg in
@@ -161,7 +164,7 @@ struct DetailView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section("标识") {
+                Section(header: Text("标识")) {
                     KeyValueRow(key: "包名", value: pkg.id, mono: true)
                     KeyValueRow(key: "版本", value: pkg.version)
                     KeyValueRow(key: "架构", value: pkg.arch, mono: true)
@@ -170,7 +173,7 @@ struct DetailView: View {
                     }
                 }
                 if !pkg.desc.isEmpty {
-                    Section("描述") {
+                    Section(header: Text("描述")) {
                         Text(pkg.desc)
                             .font(.footnote)
                     }
@@ -183,8 +186,8 @@ struct DetailView: View {
                         Label("导出为 deb", systemImage: "square.and.arrow.up")
                     }
                 }
-                Section("说明") {
-                    Text("导出结果在「文件」App → 本 App → JiboDeb 目录下。")
+                Section(header: Text("说明")) {
+                    Text("导出结果在「文件」App → 季伯导出 → JiboDeb 目录下。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
