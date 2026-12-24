@@ -4,28 +4,27 @@ fix_macho.py —— 修 swiftc/lld 产物里 chained fixups 与 exports trie 重
 
 ## 为什么需要这一步
 
-`ld64.lld`（swiftc 在 Linux/CI 上走的后端）会把 `LC_DYLD_CHAINED_FIXUPS` 和
-`LC_DYLD_EXPORTS_TRIE` 两条命令的 dataoff 指向 `__LINKEDIT` 的同一个位置。
-两份数据互相覆盖：
+`ld64.lld`（swiftc 在 CI 上走的后端）有个硬伤：
 
+  · fixups header 实际写在 `__LINKEDIT` 起点
+  · 但 `LC_DYLD_CHAINED_FIXUPS.dataoff` 指向 `起点 + N`（N 不固定，实测 128/184/240/536）
+  · 而 `LC_DYLD_EXPORTS_TRIE.dataoff` 正好指向起点
+
+所以：
   · dyld 读 exports trie → 拿到的是 fixups 二进制 → 解析失败
-  · dyld 读 chained fixups → 拿到的是 exports trie
+  · 把 dataoff 改回起点后 → 与 exports trie 重叠 → 还是失败
 
-两边都越界 → 进程被 kill → 用户看到「闪退」。
+**必须删掉其中一个。** 主程序不需要导出符号表，所以删 `EXPORTS_TRIE`。
 
-**Apple 自己的 ld64 不会这样**，所以真机 SDK 编译的 App（比如 JiboCleaner）没这个问题。
-但只要用到 lld，就必须事后修。
+## 修法（顺序很重要）
 
-## 修法
+1. 校验 fixups header（version 必须为 0）→ 若不对，在 `__LINKEDIT` 里扫真 header
+2. **先删 `LC_DYLD_EXPORTS_TRIE`**（真删 + 命令前移 + sizeofcmds 减少）
+3. 再把 `FIXUPS.dataoff` 指到真 header，并算出数据长度
+4. 删畸形的 `LC_DYLD_INFO_ONLY`（偏移越界时）
+5. 补 `LC_MAIN`（lld 不生成；entryoff 从符号表 `_main` 算）
 
-1. 校验 fixups header（version 必须是 0），找到真正的数据
-2. **真正删除** `LC_DYLD_EXPORTS_TRIE`（主程序不需要导出符号表），
-   把后面所有 load command 前移，`sizeofcmds` 同步减少
-3. `SYMTAB` 的 symoff / stroff 是**文件绝对偏移**，删命令不影响它们 —— 保持原值
-4. 若 `LC_DYLD_INFO_ONLY` 的偏移越界（lld 也会写错），一并删除
-5. `LC_MAIN` 缺失则补上（entryoff 从符号表 `_main` 算）
-
-**绝不移动文件内容**，只改 header 区。
+**绝不移动文件内容**，只改 header 区 —— 这样 SYMTAB 的绝对偏移不受影响。
 
 用法：
     python3 tools/fix_macho.py <Mach-O>
@@ -65,49 +64,65 @@ def segments(d):
     return segs
 
 
-def check(data):
-    d = bytearray(data)
-    info = {}
+def find_fixups_cmd(d):
     for c, s, o in cmds(d):
         if c == LC_DYLD_CHAINED_FIXUPS:
-            info["fixups"] = struct.unpack("<II", d[o + 8:o + 16]) + (o,)
-        if c == LC_DYLD_EXPORTS_TRIE:
-            info["exports"] = struct.unpack("<II", d[o + 8:o + 16]) + (o,)
-        if c == LC_DYLD_INFO_ONLY:
-            info["dyldinfo"] = struct.unpack("<IIIIIIIIII", d[o + 8:o + 48]) + (o,)
-        if c == LC_MAIN:
-            info["main"] = struct.unpack("<Q", d[o + 8:o + 16])[0]
-    return info
-
-
-def main_entryoff(d):
-    """从符号表找 _main，算相对 __TEXT 文件起点的 entryoff"""
-    segs = segments(d)
-    text = segs.get("__TEXT")
-    if not text:
-        return None
-    st = None
-    for c, s, o in cmds(d):
-        if c == LC_SYMTAB:
-            symoff, nsyms, stroff, _ = struct.unpack("<IIII", d[o + 8:o + 24])
-            st = (symoff, nsyms, stroff)
-    if not st:
-        return None
-    symoff, nsyms, stroff = st
-    for k in range(nsyms):
-        p = symoff + k * 16
-        if p + 16 > len(d):
-            break
-        strx, typ, sect, desc, val = struct.unpack("<IBBHQ", d[p:p + 16])
-        name = d[stroff + strx:].split(b"\0")[0].decode(errors="replace")
-        if name == "_main":
-            return val - text["vm"] + text["fo"]
+            return o
     return None
+
+
+def fixups_data(d, hdr_off):
+    do, ds = struct.unpack("<II", d[hdr_off + 8:hdr_off + 16])
+    return do, ds
+
+
+def is_valid_fixups_header(d, at):
+    """判断 at 处是不是合法的 chained fixups header"""
+    if at + 28 > len(d):
+        return None
+    v, st, im, sy, ic, fmt, syf = struct.unpack("<IIIIIII", d[at:at + 28])
+    if v != 0:
+        return None
+    if not (0 < st < 0x100000):
+        return None
+    if not (0 < im < 0x100000):
+        return None
+    if not (0 < sy < 0x100000):
+        return None
+    if ic > 100000:
+        return None
+    if fmt > 8 or syf > 8:
+        return None
+    return dict(at=at, starts=st, imports=im, symbols=sy, count=ic, fmt=fmt)
+
+
+def scan_fixups_header(d, le_start, le_end):
+    """在 __LINKEDIT 里扫真正的 fixups header"""
+    for at in range(le_start, min(le_start + 8192, le_end - 28)):
+        h = is_valid_fixups_header(d, at)
+        if h:
+            return h
+    return None
+
+
+def fixups_length(d, h):
+    """算 fixups 数据总长（header + starts + imports + symbols 字符串）"""
+    maxname = 0
+    for k in range(h["count"]):
+        p = h["at"] + h["imports"] + k * 4
+        if p + 4 > len(d):
+            break
+        e = struct.unpack("<I", d[p:p + 4])[0]
+        maxname = max(maxname, (e >> 9) & 0x7FFFFF)
+    q = h["at"] + h["symbols"] + maxname
+    while q < len(d) and d[q] != 0:
+        q += 1
+    return q - h["at"]
 
 
 def drop_cmd(d, cmd_type):
     """真正删除一条 load command：后面的命令前移，sizeofcmds 同步减少。
-    不移动任何文件内容，所以 SYMTAB 等绝对偏移不受影响。"""
+    不移动任何文件内容，所以绝对偏移不受影响。"""
     all_cmds = cmds(d)
     keep = [x for x in all_cmds if x[0] != cmd_type]
     if len(keep) == len(all_cmds):
@@ -127,7 +142,6 @@ def drop_cmd(d, cmd_type):
 
 
 def append_cmd(d, raw):
-    """往 header 空隙里塞一条命令（不移动内容）"""
     sz = struct.unpack("<I", d[20:24])[0]
     lc_end = 32 + sz
     segs = segments(d)
@@ -140,93 +154,87 @@ def append_cmd(d, raw):
     struct.pack_into("<I", d, 20, sz + len(raw))
 
 
+def main_entryoff(d):
+    segs = segments(d)
+    text = segs.get("__TEXT")
+    if not text:
+        return None
+    st = None
+    for c, s, o in cmds(d):
+        if c == LC_SYMTAB:
+            st = struct.unpack("<IIII", d[o + 8:o + 24])
+    if not st:
+        return None
+    symoff, nsyms, stroff, _ = st
+    for k in range(nsyms):
+        p = symoff + k * 16
+        if p + 16 > len(d):
+            break
+        strx, typ, sect, desc, val = struct.unpack("<IBBHQ", d[p:p + 16])
+        name = d[stroff + strx:].split(b"\0")[0].decode(errors="replace")
+        if name == "_main":
+            return val - text["vm"] + text["fo"]
+    return None
+
+
 def fix(data, verbose=True):
     d = bytearray(data)
-
-    # ---- 1. 读现状 ----
-    info = check(d)
-    fixups = info.get("fixups")
-    exports = info.get("exports")
-    dyldinfo = info.get("dyldinfo")
-    has_main = "main" in info
-
-    if verbose:
-        print("[i] 原始 load command：")
-        if fixups:
-            print("    FIXUPS   off=%d size=%d" % (fixups[0], fixups[1]))
-        if exports:
-            print("    EXPORTS  off=%d size=%d" % (exports[0], exports[1]))
-        if dyldinfo:
-            v = dyldinfo
-            print("    DYLD_INFO rebase=(%d,%d) bind=(%d,%d) lazy=(%d,%d) export=(%d,%d)"
-                  % (v[0], v[1], v[2], v[3], v[4], v[5], v[8], v[9]))
-        print("    LC_MAIN  %s" % ("entryoff=%#x" % info["main"] if has_main else "缺失"))
+    segs = segments(d)
+    le = segs.get("__LINKEDIT")
+    if not le:
+        raise SystemExit("[x] 没有 __LINKEDIT 段")
+    le_start, le_end = le["fo"], le["fo"] + le["fs"]
 
     changed = False
 
-    # ---- 2. fixups 与 exports 重叠 → 删 exports ----
-    if fixups and exports and fixups[0] == exports[0]:
+    # ---- 1. 找 FIXUPS 命令，判断其 dataoff 是否有效 ----
+    fx_off = find_fixups_cmd(d)
+    real_header = None
+    if fx_off is not None:
+        dataoff, datasize = fixups_data(d, fx_off)
         if verbose:
-            print("[!] FIXUPS 与 EXPORTS_TRIE 指向同一偏移 %d —— 这正是闪退原因" % fixups[0])
-        drop_cmd(d, LC_DYLD_EXPORTS_TRIE)
-        changed = True
-        if verbose:
-            print("[+] 已删除 LC_DYLD_EXPORTS_TRIE（主程序不需要导出符号表）")
+            print("[i] FIXUPS dataoff=%d datasize=%d" % (dataoff, datasize))
+        h = is_valid_fixups_header(d, dataoff)
+        if h is None:
+            if verbose:
+                print("[!] dataoff=%d 处不是合法 fixups header" % dataoff)
+            real_header = scan_fixups_header(d, le_start, le_end)
+            if real_header and verbose:
+                print("[+] 在 __LINKEDIT 起点附近找到真 header：offset=%d count=%d fmt=%d"
+                      % (real_header["at"], real_header["count"], real_header["fmt"]))
+        else:
+            real_header = h
 
-    # ---- 3. 校验 fixups header 是否合法 ----
-    info2 = check(d)
-    fixups = info2.get("fixups")
-    if fixups:
-        off, size = fixups[0], fixups[1]
-        if size >= 28 and off + 28 <= len(d):
-            version = struct.unpack("<I", d[off:off + 4])[0]
-            count = struct.unpack("<I", d[off + 16:off + 20])[0]
-            if version != 0:
-                if verbose:
-                    print("[!] FIXUPS 指向的 offset %d 处 version=%d（应为 0），"
-                          "说明数据不是 fixups header" % (off, version))
-                    # 在 __LINKEDIT 里找真正的 header
-                    segs = segments(d)
-                    le = segs.get("__LINKEDIT")
-                    if le:
-                        start = le["fo"]
-                        end = le["fo"] + le["fs"]
-                        for at in range(start, min(start + 8192, end - 28)):
-                            v = struct.unpack("<I", d[at:at + 4])[0]
-                            if v != 0:
-                                continue
-                            st, im, sy, ic, fmt, syf = struct.unpack("<IIIIII", d[at + 4:at + 28])
-                            if 0 < st < 0x100000 and 0 < im < 0x100000 \
-                               and 0 < sy < 0x100000 and ic < 100000 and fmt <= 8 and syf <= 8:
-                                o = fixups[2]
-                                struct.pack_into("<I", d, o + 8, at)
-                                # 算数据长度
-                                maxn = 0
-                                for k in range(ic):
-                                    p = at + im + k * 4
-                                    if p + 4 > len(d):
-                                        break
-                                    e = struct.unpack("<I", d[p:p + 4])[0]
-                                    maxn = max(maxn, (e >> 9) & 0x7FFFFF)
-                                q = at + sy + maxn
-                                while q < end and d[q] != 0:
-                                    q += 1
-                                struct.pack_into("<I", d, o + 12, q - at)
-                                changed = True
-                                if verbose:
-                                    print("[+] 找到真正的 fixups header 在 %d（count=%d fmt=%d），"
-                                          "已改指过去，长度 %d" % (at, ic, fmt, q - at))
-                                break
-            else:
-                if verbose:
-                    print("[i] FIXUPS header 合法：off=%d size=%d version=0 imports=%d"
-                          % (off, size, count))
+    # ---- 2. 先删 EXPORTS_TRIE（无论它是否已重叠）----
+    has_exports = any(c == LC_DYLD_EXPORTS_TRIE for c, s, o in cmds(d))
+    if has_exports:
+        if real_header is not None:
+            if verbose:
+                print("[!] 删除 LC_DYLD_EXPORTS_TRIE —— 主程序不需要导出符号表，"
+                      "留着会与 fixups 抢 __LINKEDIT 起点")
+            drop_cmd(d, LC_DYLD_EXPORTS_TRIE)
+            changed = True
+        else:
+            if verbose:
+                print("[i] 保留 EXPORTS_TRIE（没有 fixups 需要抢位）")
 
-    # ---- 4. 畸形的 DYLD_INFO_ONLY（偏移越界）→ 删 ----
-    info3 = check(d)
-    dyldinfo = info3.get("dyldinfo")
-    if dyldinfo:
-        v = dyldinfo
+    # ---- 3. 把 FIXUPS 指到真 header ----
+    if real_header is not None:
+        fx_off = find_fixups_cmd(d)     # 删命令后位置可能变了，重新找
+        if fx_off is not None:
+            length = fixups_length(d, real_header)
+            struct.pack_into("<I", d, fx_off + 8, real_header["at"])
+            struct.pack_into("<I", d, fx_off + 12, length)
+            changed = True
+            if verbose:
+                print("[+] FIXUPS → off=%d size=%d（version=0，%d 条 import）"
+                      % (real_header["at"], length, real_header["count"]))
+
+    # ---- 4. 删畸形的 DYLD_INFO_ONLY ----
+    di = next((x for x in cmds(d) if x[0] == LC_DYLD_INFO_ONLY), None)
+    if di:
+        c, s, o = di
+        v = struct.unpack("<IIIIIIIIII", d[o + 8:o + 48])
         bad = []
         for k, nm in ((0, "rebase"), (2, "bind"), (4, "lazy"), (8, "export")):
             o2, sz2 = v[k], v[k + 1]
@@ -239,12 +247,11 @@ def fix(data, verbose=True):
                 print("[!] LC_DYLD_INFO_ONLY 偏移越界（%s），已删除" % ", ".join(bad))
 
     # ---- 5. 补 LC_MAIN ----
-    info4 = check(d)
-    if "main" not in info4:
+    if not any(c == LC_MAIN for c, s, o in cmds(d)):
         eo = main_entryoff(d)
         if eo is None:
             if verbose:
-                print("[i] 找不到 _main 符号，跳过 LC_MAIN")
+                print("[i] 找不到 _main 符号，跳过 LC_MAIN（部分产物本来就不需要）")
         else:
             append_cmd(d, struct.pack("<IIQQ", LC_MAIN, 24, eo, 0))
             changed = True
@@ -252,6 +259,56 @@ def fix(data, verbose=True):
                 print("[+] 补上 LC_MAIN entryoff=%#x" % eo)
 
     return bytes(d), changed
+
+
+def verify(d):
+    """返回 (ok, 说明)"""
+    problems = []
+    info = {}
+    for c, s, o in cmds(d):
+        if c == LC_DYLD_CHAINED_FIXUPS:
+            info["fixups"] = struct.unpack("<II", d[o + 8:o + 16])
+        elif c == LC_DYLD_EXPORTS_TRIE:
+            info["exports"] = struct.unpack("<II", d[o + 8:o + 16])
+        elif c == LC_DYLD_INFO_ONLY:
+            info["dyldinfo"] = struct.unpack("<IIIIIIIIII", d[o + 8:o + 48])
+        elif c == LC_MAIN:
+            info["main"] = struct.unpack("<Q", d[o + 8:o + 16])[0]
+        elif c == LC_SYMTAB:
+            info["symtab"] = struct.unpack("<IIII", d[o + 8:o + 24])
+
+    if "fixups" in info and "exports" in info:
+        f, e = info["fixups"], info["exports"]
+        if f[0] < e[0] + e[1] and e[0] < f[0] + f[1]:
+            problems.append("FIXUPS[%d,%d) 与 EXPORTS[%d,%d) 重叠"
+                            % (f[0], f[0]+f[1], e[0], e[0]+e[1]))
+
+    if "fixups" in info:
+        do, ds = info["fixups"]
+        if do + ds > len(d):
+            problems.append("FIXUPS 越界 %d+%d > %d" % (do, ds, len(d)))
+        elif ds >= 28:
+            v = struct.unpack("<I", d[do:do+4])[0]
+            if v != 0:
+                problems.append("FIXUPS version=%d（应为 0）" % v)
+
+    if "dyldinfo" in info:
+        v = info["dyldinfo"]
+        for k, nm in ((0, "rebase"), (2, "bind"), (4, "lazy"), (8, "export")):
+            if v[k+1] and v[k] + v[k+1] > len(d):
+                problems.append("DYLD_INFO.%s 越界 %d+%d" % (nm, v[k], v[k+1]))
+
+    if "symtab" in info:
+        so, ns, sto, sts = info["symtab"]
+        if so + ns*16 > len(d):
+            problems.append("SYMTAB.syms 越界 %d+%d" % (so, ns*16))
+        if sto + sts > len(d):
+            problems.append("SYMTAB.strs 越界 %d+%d" % (sto, sts))
+
+    if not info.get("main"):
+        problems.append("缺 LC_MAIN")
+
+    return (len(problems) == 0, problems, info)
 
 
 def main():
@@ -265,17 +322,31 @@ def main():
         return 1
 
     if "--check" in sys.argv:
-        info = check(data)
-        print(info)
-        return 0
+        ok, problems, info = verify(data)
+        print("现状:", info)
+        if problems:
+            for p in problems:
+                print("  !!", p)
+        else:
+            print("  OK")
+        return 0 if ok else 1
 
     out, changed = fix(data)
-    if changed:
-        open(path, "wb").write(out)
-        print("[+] 已写回 %s（%d 字节）" % (path, len(out)))
+    open(path, "wb").write(out)
+
+    ok, problems, info = verify(out)
+    print("=" * 50)
+    if ok:
+        print("[✓] 修复后结构完全合法")
+        print("     FIXUPS=%s" % (info.get("fixups"),))
+        print("     LC_MAIN=%#x" % info["main"])
+        print("     SYMTAB=%s" % (info.get("symtab"),))
+        return 0
     else:
-        print("[i] 无需修改")
-    return 0
+        print("[x] 修复后仍有问题：")
+        for p in problems:
+            print("    -", p)
+        return 1
 
 
 if __name__ == "__main__":
