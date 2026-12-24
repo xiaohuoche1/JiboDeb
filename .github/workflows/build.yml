@@ -10,8 +10,7 @@ name: Build JiboDeb
 #   rootless（/var/jb 前缀，Architecture: iphoneos-arm64）
 #   roothide（无前缀，  Architecture: iphoneos-arm64e）
 # 注意：两个包的**二进制都是 arm64**。arm64e 设备能直接跑 arm64 二进制，
-#       而 swiftc 直接出 arm64e 需要额外处理（指针认证 / -target 支持不稳定），
-#       没有必要冒这个风险。
+#       而 swiftc 直接出 arm64e 需要额外处理（指针认证 / -target 支持不稳定）。
 
 on:
   push:
@@ -67,20 +66,21 @@ jobs:
             test -f "$f" || { echo "缺文件: $f"; exit 1; }
             echo "OK $f"
           done
-          # 关键断言：缺 UIApplicationSceneManifest 会导致 iOS 13+ 启动失败
           grep -q 'UIApplicationSceneManifest' JiboDeb/Info.plist \
             || { echo "Info.plist 缺 UIApplicationSceneManifest"; exit 1; }
           grep -q 'CFBundleSupportedPlatforms' JiboDeb/Info.plist \
             || { echo "Info.plist 缺 CFBundleSupportedPlatforms"; exit 1; }
           echo "plist 关键项齐全"
 
-      - name: 生成图标
+      - name: 生成图标（numpy + Pillow）
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --upgrade pip
-          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet pillow
+          # 必须装 numpy：gen_icon.py 用向量化绘制，纯 Python 逐像素会超时
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy pillow
           echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> $GITHUB_ENV
+          "$RUNNER_TEMP/venv/bin/python" -c "import numpy, PIL; print('numpy', numpy.__version__, '| pillow', PIL.__version__)"
           $PYTHON tools/gen_icon.py --out "$RUNNER_TEMP/icons"
           ls -la "$RUNNER_TEMP/icons"
 
@@ -95,7 +95,6 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" \
             "$APPDIR/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1" "$APPDIR/Info.plist"
-          # 用实际 SDK 版本覆盖写死的值，避免 LaunchServices 认为平台不匹配
           /usr/libexec/PlistBuddy -c "Set :DTSDKName iphoneos$SDKVER" \
             "$APPDIR/Info.plist" 2>/dev/null || true
           printf 'APPL????' > "$APPDIR/PkgInfo"
@@ -109,9 +108,6 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "SDK=$SDK"
 
-          # 两个 scheme 都编 arm64：arm64e 设备能跑 arm64，
-          # 而 swiftc 直接 -target arm64e 在部分 Xcode 版本上会报
-          # "unknown target triple" 或需要额外指针认证处理，不值得冒险。
           xcrun --sdk iphoneos swiftc \
             -target arm64-apple-ios15.0 \
             -sdk "$SDK" \
