@@ -1,0 +1,14 @@
+Package: com.jiboteng.jibodeb
+Name: 季伯导出
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 把已安装的插件反向打成 .deb —— 源下架、私有源、改过的包都能导出
+ 打开 App 看到已安装插件列表，点一下或左滑即可导出成 deb。
+ 导出结果在「文件」App → 季伯导出 → JiboDeb 目录，可直接分享或用 Filza 安装。
+ 打包逻辑自己实现（tar 头 + ar 头 + gzip），不依赖 dpkg-deb / ar / gzip 命令。
+ 支持 rootless 与 roothide 两种越狱环境。
+Maintainer: 季伯腾
+Author: 季伯腾
+Section: Utilities
+Depends: firmware (>= 15.0)
+Tag: compatible_min::ios15.0
