@@ -3,7 +3,7 @@
 //  JiboDeb
 //
 //  App 入口。用 SwiftUI 的 App 协议，iOS 15+ 直接用，
-// 不手写 UIApplicationMain、不碰 ObjC runtime。
+//  不手写 UIApplicationMain、不碰 ObjC runtime。
 //
 
 import SwiftUI
@@ -26,8 +26,11 @@ struct JiboDebApp: App {
 }
 
 // MARK: - 数据层
+//
+// 不用 @MainActor 标注整个类：SwiftUI 的 App.init 是 nonisolated，
+// 在里面构造 @MainActor 类会在部分 Swift 版本上直接编译失败。
+// 改用 DispatchQueue.main.async 保证 UI 更新在主线程，兼容性最好。
 
-@MainActor
 final class PackageStore: ObservableObject {
 
     @Published var packages: [InstalledPackage] = []
@@ -56,17 +59,29 @@ final class PackageStore: ObservableObject {
     }
 
     func reload() {
-        guard let detected = DpkgDatabase.detect() else {
-            dbRoot = "（找不到 dpkg 数据库）"
-            statusLine = "请检查越狱环境"
-            return
+        // 读 166KB status + 建 130 个对象，放到后台，避免首屏卡住
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let detected = DpkgDatabase.detect() else {
+                DispatchQueue.main.async {
+                    self?.dbRoot = "（找不到 dpkg 数据库）"
+                    self?.statusLine = "请检查越狱环境"
+                }
+                return
+            }
+            let db = detected
+            let builder = DebBuilder(db: db)
+            let list = db.installedPackages()
+            let root = db.root
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.db = db
+                self.builder = builder
+                self.dbRoot = root.isEmpty ? "/" : root
+                self.packages = list
+                self.statusLine = "共 \(list.count) 个已安装包"
+                self.append("数据库：\(self.dbRoot)，\(list.count) 个包")
+            }
         }
-        db = detected
-        builder = DebBuilder(db: detected)
-        dbRoot = detected.root.isEmpty ? "/" : detected.root
-        packages = detected.installedPackages()
-        statusLine = "共 \(packages.count) 个已安装包"
-        append("数据库：\(dbRoot)，\(packages.count) 个包")
     }
 
     func append(_ s: String) {
@@ -79,25 +94,26 @@ final class PackageStore: ObservableObject {
     // MARK: 导出
 
     func export(_ pkg: InstalledPackage) {
-        guard !isWorking, let builder else { return }
+        guard !isWorking, let builder = builder else { return }
         isWorking = true
         statusLine = "正在导出 \(pkg.displayName)…"
         let out = DebBuilder.defaultOutputDir() + "/" + pkg.id + ".deb"
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let size = try builder.export(package: pkg.id, to: out) { msg in
-                    Task { @MainActor in self.append(msg) }
+                    DispatchQueue.main.async { self?.append(msg) }
                 }
-                await MainActor.run {
+                DispatchQueue.main.async {
+                    guard let self else { return }
                     self.isWorking = false
                     self.statusLine = "完成：\(pkg.displayName)"
                     self.exportedPaths.insert(out, at: 0)
                     self.append("✓ \(pkg.id).deb  \(size) 字节")
                 }
             } catch {
-                await MainActor.run {
+                DispatchQueue.main.async {
+                    guard let self else { return }
                     self.isWorking = false
                     self.statusLine = "失败：\(error.localizedDescription)"
                     self.append("✗ \(pkg.id)：\(error.localizedDescription)")
@@ -112,8 +128,7 @@ final class PackageStore: ObservableObject {
         let list = packages
         statusLine = "正在导出全部 \(list.count) 个…"
 
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             var ok = 0, fail = 0
             let dir = DebBuilder.defaultOutputDir()
             for (i, p) in list.enumerated() {
@@ -125,9 +140,10 @@ final class PackageStore: ObservableObject {
                     fail += 1
                 }
                 let msg = "[\(i + 1)/\(list.count)] \(p.id) 累计 成功\(ok) 失败\(fail)"
-                await MainActor.run { self.append(msg) }
+                DispatchQueue.main.async { self?.append(msg) }
             }
-            await MainActor.run {
+            DispatchQueue.main.async {
+                guard let self else { return }
                 self.isWorking = false
                 self.statusLine = "全部完成：成功 \(ok)，失败 \(fail)"
                 self.exportedPaths = [dir]
