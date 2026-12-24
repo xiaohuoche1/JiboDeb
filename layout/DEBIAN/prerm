@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+R=""
+[ -d /var/jb ] && R=/var/jb
+for u in "$R/usr/bin/uicache" /usr/bin/uicache; do
+  [ -x "$u" ] && { "$u" -a >/dev/null 2>&1 || "$u" >/dev/null 2>&1 || true; break; }
+done
+exit 0
