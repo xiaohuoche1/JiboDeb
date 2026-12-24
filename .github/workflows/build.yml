@@ -3,7 +3,7 @@ name: Build JiboDeb
 # 用 macOS runner 上真实的 iOS SDK 编译 SwiftUI App。
 #
 # 为什么不再手搓 Mach-O：
-#   lld 生成的 chained fixups 布局、LC_MAIN、签名、entitlements 全都有坑，
+#   ld64.lld 生成的 chained fixups 布局、LC_MAIN、签名、entitlements 全都有坑，
 #   而且没有真 SDK 时 UIKit 链接不可靠。用 swiftc + 官方 SDK 才是一次做对的路。
 #
 # 产出两个 deb：rootless（/var/jb + arm64）/ roothide（无前缀 + arm64e）
@@ -57,6 +57,7 @@ jobs:
                    JiboDeb/Gzip.swift \
                    JiboDeb/Info.plist \
                    JiboDeb/JiboDeb.entitlements \
+                   tools/gen_icon.py \
                    control; do
             test -f "$f" || { echo "缺文件: $f"; exit 1; }
             echo "OK $f"
@@ -68,22 +69,27 @@ jobs:
             || { echo "Info.plist 缺 CFBundleSupportedPlatforms"; exit 1; }
           echo "plist 关键项齐全"
 
+      - name: 生成图标
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --upgrade pip
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet pillow
+          echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> $GITHUB_ENV
+          $PYTHON tools/gen_icon.py --out "$RUNNER_TEMP/icons"
+          ls -la "$RUNNER_TEMP/icons"
+
       - name: 构造 .app 目录
         run: |
           set -euo pipefail
           APPDIR="$RUNNER_TEMP/$APP_NAME.app"
           rm -rf "$APPDIR" && mkdir -p "$APPDIR"
 
-          # 图标（仓库里已有的 10 张）
-          cp assets/icons/*.png "$APPDIR/" 2>/dev/null || true
-
-          # Info.plist
+          cp "$RUNNER_TEMP/icons/"*.png "$APPDIR/"
           cp JiboDeb/Info.plist "$APPDIR/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" \
             "$APPDIR/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1" "$APPDIR/Info.plist"
-
-          # PkgInfo（老 iOS 兼容）
           printf 'APPL????' > "$APPDIR/PkgInfo"
 
           echo "APPDIR=$APPDIR" >> $GITHUB_ENV
@@ -116,15 +122,14 @@ jobs:
             JiboDeb/Gzip.swift
 
           file "$APPDIR/$APP_NAME"
-          otool -L "$APPDIR/$APP_NAME"
 
-      - name: 校验二进制
+      - name: 校验二进制结构
         run: |
           set -euo pipefail
           BIN="$APPDIR/$APP_NAME"
 
           python3 - "$BIN" <<'PY'
-          import struct, sys, subprocess
+          import struct, sys
           p = sys.argv[1]
           d = open(p, "rb").read()
           magic, cput, cpusub, ft, ncmds, sz, flags = struct.unpack("<IiiIIII", d[:28])
@@ -145,13 +150,7 @@ jobs:
           eo = struct.unpack("<Q", d[cmds[0x80000022][0]+8:][:8])[0]
           print(f"LC_MAIN entryoff={eo:#x}")
 
-          # LC_CODE_SIGNATURE（ldid 会加，这里允许后加）
-          if 0x1D in cmds:
-              so, ss = struct.unpack("<II", d[cmds[0x1D][0]+8:][:8])
-              print(f"LC_CODE_SIGNATURE off={so} size={ss}")
-
-          # CHAINED_FIXUPS 与 EXPORTS_TRIE 不能重叠（这是 lld 才有的问题，
-          # 真 SDK 不会出现，但顺手断言一下）
+          # EXPORTS_TRIE 与 FIXUPS 不能重叠（lld 才有的问题，顺手断言）
           et = fx = None
           for o in cmds.get(0x80000034, []):
               et = struct.unpack("<II", d[o+8:o+16])
@@ -161,6 +160,10 @@ jobs:
               print(f"EXPORTS_TRIE off={et[0]} size={et[1]}")
               print(f"FIXUPS       off={fx[0]} size={fx[1]}")
               assert not (et[0] < fx[0]+fx[1] and fx[0] < et[0]+et[1]), "两者重叠！"
+
+          # 必须是动态链接（有 LOAD_DYLIB）
+          assert 0xC in cmds, "没有 LC_LOAD_DYLIB，可能是静态产物"
+          print(f"LOAD_DYLIB × {len(cmds[0xC])}")
           print("二进制结构 OK")
           PY
 
@@ -170,9 +173,9 @@ jobs:
           brew install ldid
           BIN="$APPDIR/$APP_NAME"
           ldid -S"JiboDeb/JiboDeb.entitlements" "$BIN"
-          echo "--- 校验 entitlements 已嵌入 ---"
+
           python3 - "$BIN" <<'PY'
-          import struct, sys, hashlib
+          import struct, sys
           d = open(sys.argv[1], "rb").read()
           ncmds = struct.unpack("<I", d[16:20])[0]
           off, sig = 32, None
@@ -236,7 +239,7 @@ jobs:
           echo "--- 产物 ---"
           ls -lh "$OUT"
           dpkg-deb -I "$OUT"
-          dpkg-deb -c "$OUT" | head -20
+          dpkg-deb -c "$OUT" | head -25
           shasum -a 256 "$OUT" | tee "$OUT.sha256"
           echo "OUTFILE=$OUT" >> $GITHUB_ENV
 
@@ -264,39 +267,34 @@ jobs:
               p += 60 + size + (size & 1)
           print("ar 成员:", list(members))
 
-          # control 字段
+          def untar(blob, key):
+              if key.endswith(".xz"): blob = lzma.decompress(blob)
+              elif key.endswith(".gz"): blob = gzip.decompress(blob)
+              return tarfile.open(fileobj=io.BytesIO(blob))
+
           ckey = next(k for k in members if k.startswith("control.tar"))
-          cblob = members[ckey]
-          if ckey.endswith(".xz"): cblob = lzma.decompress(cblob)
-          elif ckey.endswith(".gz"): cblob = gzip.decompress(cblob)
-          with tarfile.open(fileobj=io.BytesIO(cblob)) as tf:
+          with untar(members[ckey], ckey) as tf:
               ctrl = tf.extractfile("./control").read().decode()
           print("--- control ---")
           print(ctrl.strip())
           assert f"Architecture: {arch}" in ctrl, "架构不符"
 
-          # payload
           dkey = next(k for k in members if k.startswith("data.tar"))
-          dblob = members[dkey]
-          if dkey.endswith(".xz"): dblob = lzma.decompress(dblob)
-          elif dkey.endswith(".gz"): dblob = gzip.decompress(dblob)
-          with tarfile.open(fileobj=io.BytesIO(dblob)) as tf:
+          with untar(members[dkey], dkey) as tf:
               names = tf.getnames()
               print(f"payload {len(names)} 项")
-              want = (f"./{pfx}/Applications/JiboDeb.app/JiboDeb" if pfx
-                      else "./Applications/JiboDeb.app/JiboDeb")
-              assert want in names, f"缺 {want}"
-              binpath = want
+              pre = (f"./{pfx}/Applications" if pfx else "./Applications")
+              binpath = pre + "/JiboDeb.app/JiboDeb"
+              plistpath = pre + "/JiboDeb.app/Info.plist"
+              assert binpath in names, f"缺 {binpath}"
+              assert plistpath in names, f"缺 {plistpath}"
               body = tf.extractfile(binpath).read()
+              plist = tf.extractfile(plistpath).read()
 
           assert body[:4] == struct.pack("<I", 0xFEEDFACF), "主程序不是 Mach-O"
           print(f"主程序 {len(body)} 字节，Mach-O 头正确")
-
-          # entitlements 在二进制里
           assert b"platform-application" in body, "缺 platform-application"
-          assert b"UIApplicationSceneManifest" in tf.extractfile(
-              f"./{pfx}/Applications/JiboDeb.app/Info.plist".lstrip("./") if pfx
-              else "./Applications/JiboDeb.app/Info.plist").read(), "plist 缺 Scene"
+          assert b"UIApplicationSceneManifest" in plist, "plist 缺 Scene 配置"
           print("门禁全过")
           PY
 
@@ -308,7 +306,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           BR="build-${{ matrix.scheme }}-${GITHUB_RUN_ID}"
           git switch -C "$BR"
-          [ -f "$OUTFILE" ] && git add -f "$OUTFILE" "$OUTFILE.sha256" || true
+          if [ -f "$OUTFILE" ]; then git add -f "$OUTFILE" "$OUTFILE.sha256"; fi
           git commit -m "build(${{ matrix.scheme }}): JiboDeb $APP_VERSION" || true
           git push origin "HEAD:$BR" --force
           echo "分支: $BR"
