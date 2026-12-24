@@ -6,7 +6,12 @@ name: Build JiboDeb
 #   ld64.lld 生成的 chained fixups 布局、LC_MAIN、签名、entitlements 全都有坑，
 #   而且没有真 SDK 时 UIKit 链接不可靠。用 swiftc + 官方 SDK 才是一次做对的路。
 #
-# 产出两个 deb：rootless（/var/jb + arm64）/ roothide（无前缀 + arm64e）
+# 产出两个 deb：
+#   rootless（/var/jb 前缀，Architecture: iphoneos-arm64）
+#   roothide（无前缀，  Architecture: iphoneos-arm64e）
+# 注意：两个包的**二进制都是 arm64**。arm64e 设备能直接跑 arm64 二进制，
+#       而 swiftc 直接出 arm64e 需要额外处理（指针认证 / -target 支持不稳定），
+#       没有必要冒这个风险。
 
 on:
   push:
@@ -32,11 +37,9 @@ jobs:
           - scheme: rootless
             arch: iphoneos-arm64
             prefix: var/jb
-            swiftarch: arm64
           - scheme: roothide
             arch: iphoneos-arm64e
             prefix: ""
-            swiftarch: arm64e
     steps:
       - uses: actions/checkout@v4
 
@@ -44,8 +47,10 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
           xcrun --sdk iphoneos --show-sdk-version
+          echo "SDKVER=$(xcrun --sdk iphoneos --show-sdk-version)" >> $GITHUB_ENV
 
       - name: 源码清单检查
         run: |
@@ -90,21 +95,25 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" \
             "$APPDIR/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1" "$APPDIR/Info.plist"
+          # 用实际 SDK 版本覆盖写死的值，避免 LaunchServices 认为平台不匹配
+          /usr/libexec/PlistBuddy -c "Set :DTSDKName iphoneos$SDKVER" \
+            "$APPDIR/Info.plist" 2>/dev/null || true
           printf 'APPL????' > "$APPDIR/PkgInfo"
 
           echo "APPDIR=$APPDIR" >> $GITHUB_ENV
           ls -la "$APPDIR"
 
-      - name: swiftc 编译
+      - name: swiftc 编译（arm64，两个包共用）
         run: |
           set -euo pipefail
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          ARCH="${{ matrix.swiftarch }}"
-          echo "SDK=$SDK  ARCH=$ARCH"
+          echo "SDK=$SDK"
 
-          # @main 需要 -parse-as-library
+          # 两个 scheme 都编 arm64：arm64e 设备能跑 arm64，
+          # 而 swiftc 直接 -target arm64e 在部分 Xcode 版本上会报
+          # "unknown target triple" 或需要额外指针认证处理，不值得冒险。
           xcrun --sdk iphoneos swiftc \
-            -target "$ARCH-apple-ios15.0" \
+            -target arm64-apple-ios15.0 \
             -sdk "$SDK" \
             -parse-as-library \
             -O \
@@ -121,7 +130,10 @@ jobs:
             JiboDeb/MD5.swift \
             JiboDeb/Gzip.swift
 
+          echo "--- file ---"
           file "$APPDIR/$APP_NAME"
+          echo "--- otool -L ---"
+          otool -L "$APPDIR/$APP_NAME"
 
       - name: 校验二进制结构
         run: |
@@ -145,12 +157,10 @@ jobs:
               cmds.setdefault(c, []).append(off)
               off += s
 
-          # LC_MAIN 必须有（真 SDK 一定有）
           assert 0x80000022 in cmds, "缺 LC_MAIN"
           eo = struct.unpack("<Q", d[cmds[0x80000022][0]+8:][:8])[0]
           print(f"LC_MAIN entryoff={eo:#x}")
 
-          # EXPORTS_TRIE 与 FIXUPS 不能重叠（lld 才有的问题，顺手断言）
           et = fx = None
           for o in cmds.get(0x80000034, []):
               et = struct.unpack("<II", d[o+8:o+16])
@@ -161,8 +171,7 @@ jobs:
               print(f"FIXUPS       off={fx[0]} size={fx[1]}")
               assert not (et[0] < fx[0]+fx[1] and fx[0] < et[0]+et[1]), "两者重叠！"
 
-          # 必须是动态链接（有 LOAD_DYLIB）
-          assert 0xC in cmds, "没有 LC_LOAD_DYLIB，可能是静态产物"
+          assert 0xC in cmds, "没有 LC_LOAD_DYLIB"
           print(f"LOAD_DYLIB × {len(cmds[0xC])}")
           print("二进制结构 OK")
           PY
