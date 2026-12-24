@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+R=""
+[ -d /var/jb ] && R=/var/jb
+APP="$R/Applications/JiboDeb.app"
+
+if [ -d "$APP" ]; then
+  chmod 755 "$APP/JiboDeb" 2>/dev/null || true
+  chown -R 0:0 "$APP" 2>/dev/null || true
+  # uicache 是让图标出现在桌面上的唯一手段，不同越狱路径参数不同，全试
+  for u in "$R/usr/bin/uicache" /usr/bin/uicache /var/jb/usr/bin/uicache; do
+    [ -x "$u" ] || continue
+    "$u" -p "$APP" >/dev/null 2>&1 && break
+    "$u" "$APP"  >/dev/null 2>&1 && break
+    "$u" -a      >/dev/null 2>&1 && break
+    "$u"         >/dev/null 2>&1 && break
+  done
+  echo "JiboDeb: 已装到 $APP，桌面应出现「季伯导出」"
+else
+  echo "JiboDeb: 没找到 $APP" >&2
+fi
+exit 0
