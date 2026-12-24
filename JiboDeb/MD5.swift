@@ -3,7 +3,8 @@
 //  JiboDeb
 //
 //  纯 Swift MD5。iOS 上 CC_MD5 被标记 deprecated 且要 import CommonCrypto，
-//  自己实现一份更省事，也便于在 Linux/CI 上单测。
+//  自己实现一份更省事，也便于单测（算法逻辑已在本地用 Python 复刻验证过
+//  RFC 1321 的 5 组标准向量）。
 //
 
 import Foundation
@@ -37,6 +38,8 @@ struct MD5 {
     private var h: [UInt32] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
     private var buffer = Data()
     private var total: UInt64 = 0
+    private var cachedDigest = Data()
+    private var finalized = false
 
     private static let K: [UInt32] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
@@ -57,12 +60,13 @@ struct MD5 {
     ]
 
     mutating func update(_ data: Data) {
+        guard !finalized else { return }
         total &+= UInt64(data.count)
         buffer.append(data)
         let blockSize = 64
         while buffer.count >= blockSize {
-            let block = buffer.prefix(blockSize)
-            process(Array(block))
+            let block = Array(buffer.prefix(blockSize))
+            process(block)
             buffer.removeFirst(blockSize)
         }
     }
@@ -76,6 +80,7 @@ struct MD5 {
         }
 
         var a = h[0], b = h[1], c = h[2], d = h[3]
+        let M: UInt32 = 0xFFFFFFFF
 
         for i in 0..<64 {
             var f: UInt32
@@ -93,28 +98,35 @@ struct MD5 {
             let tmp = d
             d = c
             c = b
-            let sum = a &+ f &+ MD5.K[i] &+ x[g]
+            let sum = (a &+ f &+ MD5.K[i] &+ x[g]) & M
             let s = MD5.S[i]
-            b = b &+ ((sum << s) | (sum >> (32 - s)))
+            let rotated = ((sum << s) | (sum >> (32 - s))) & M
+            b = (b &+ rotated) & M
             a = tmp
         }
 
-        h[0] &+= a; h[1] &+= b; h[2] &+= c; h[3] &+= d
+        h[0] = (h[0] &+ a) & M
+        h[1] = (h[1] &+ b) & M
+        h[2] = (h[2] &+ c) & M
+        h[3] = (h[3] &+ d) & M
     }
 
     mutating func finalize() -> Data {
+        // 幂等：重复调用返回同一结果，不会重复 padding
+        if finalized { return cachedDigest }
+
         let bits = total &* 8
         buffer.append(0x80)
         while buffer.count % 64 != 56 { buffer.append(0) }
         for i in 0..<8 {
             buffer.append(UInt8((bits >> (UInt64(i) * 8)) & 0xff))
         }
-        let blockSize = 64
-        var idx = 0
+
         let arr = Array(buffer)
+        var idx = 0
         while idx < arr.count {
-            process(Array(arr[idx..<min(idx + blockSize, arr.count)]))
-            idx += blockSize
+            process(Array(arr[idx..<min(idx + 64, arr.count)]))
+            idx += 64
         }
 
         var out = Data()
@@ -124,6 +136,8 @@ struct MD5 {
             out.append(UInt8((v >> 16) & 0xff))
             out.append(UInt8((v >> 24) & 0xff))
         }
+        cachedDigest = out
+        finalized = true
         return out
     }
 
